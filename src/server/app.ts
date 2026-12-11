@@ -2738,6 +2738,9 @@ export function createTriLCApp(env: TriLCEnv) {
             const bridge = await sendClaudeMessage(session.sessionId, body.message.trim(), {
               cwd: session.cwd || env.projectRoot,
               timeoutMs,
+              // fork 标题钉：派生会话钉 <seat>-fork-<taskId>，防继承席位 customTitle
+              // 造成同名多候选（重启去歧义歧义拒→席位纯 -n 零档→桥 resume 断链）
+              sessionTitle: `${lookupKey}-fork-${taskId}`,
             });
             if (bridge.ok) {
               res.writeHead(200, { 'content-type': 'application/json' });

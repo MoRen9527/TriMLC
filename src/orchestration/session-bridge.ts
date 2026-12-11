@@ -22,6 +22,8 @@ export interface ClaudeBridgeOptions {
   claudeBin?: string;
   cwd?: string;
   timeoutMs?: number;
+  /** Fork 标题钉：不传则 fork 继承源席 customTitle=标题污染（同名多候选→重启纯 -n 断链，2026-12-12 实锚） */
+  sessionTitle?: string;
 }
 
 export interface ClaudeSendResult {
@@ -72,9 +74,12 @@ export async function sendMessage(
   opts: ClaudeBridgeOptions = {},
 ): Promise<ClaudeSendResult> {
   try {
+    const args = ['-p', '--resume', sessionId, '--fork-session'];
+    if (opts.sessionTitle) args.push('-n', opts.sessionTitle);
+    args.push(message);
     const { stdout } = await execFileP(
       resolveBin(opts),
-      ['-p', '--resume', sessionId, '--fork-session', message],
+      args,
       {
         cwd: resolveCwd(opts),
         timeout: opts.timeoutMs ?? 120_000,
