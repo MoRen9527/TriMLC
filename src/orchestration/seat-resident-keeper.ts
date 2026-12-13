@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { ResidentDispatcher, DispatchJournal, type DispatchRequest, type PriorityName } from './resident-dispatch.ts';
 
 export type SeatMode = 'resident' | 'fork';
 
@@ -123,12 +124,58 @@ export interface KeeperEvent {
 export class ResidentKeeper {
   private procs = new Map<string, ResidentProc>();
   private events: KeeperEvent[] = [];
+  private dispatchers = new Map<string, ResidentDispatcher>();
+  private journal: DispatchJournal;
   constructor(
     private rosterPath: string,
     private claudeBin: string = process.env.TRIMLC_CLAUDE_BIN ?? 'claude',
     private logSink: (e: KeeperEvent) => void = () => {},
     private spawnFn: typeof spawn = spawn, // 测试注入面（D-7 用例零真进程）
-  ) {}
+  ) {
+    this.journal = new DispatchJournal(join(dirname(rosterPath), 'dispatch-journal.jsonl'));
+  }
+
+  /** 接线段 M-2/3/4/5: 投递入口（受理面·dispatcher per-seat 独占） */
+  dispatch(req: { seat: string; msgId: string; nonce: string; sourceSeat: string; priority: PriorityName; content: string }) {
+    let d = this.dispatchers.get(req.seat);
+    if (!d) {
+      const proc = this.procs.get(req.seat);
+      if (!proc) return { accepted: false, duplicate: false, msgId: req.msgId, result: '(no-resident-process)' };
+      d = this.buildDispatcher(req.seat, proc);
+    }
+    return d.accept(req as DispatchRequest);
+  }
+
+  private buildDispatcher(seat: string, proc: ResidentProc): ResidentDispatcher {
+    const existing = this.dispatchers.get(seat);
+    if (existing) return existing;
+    const stream = {
+      write: (line: string): boolean => {
+        try { proc.child.stdin.write(line); return true; } catch { return false; }
+      },
+      sessionId: () => proc.entry.sessionId,
+      alive: () => !proc.child.killed && proc.child.exitCode === null,
+    };
+    const d = new ResidentDispatcher(seat, stream, this.journal, {
+      onResult: (msgId, result) => {
+        // M-2 结果段: 异步回写（callbackUrl env·B7 202 同口径）
+        const cb = process.env.B8_RESULT_CALLBACK_URL;
+        if (cb) {
+          import('node:http').then(({ request }) => {
+            try {
+              const body = JSON.stringify({ seat, msgId, result, delivery_form: 'resident-stream', session_id: proc.entry.sessionId });
+              const u = new URL(cb);
+              const rq = request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, () => {});
+              rq.on('error', () => {});
+              rq.end(body);
+            } catch { /* 回写零阻断 */ }
+          }).catch(() => {});
+        }
+      },
+    });
+    this.dispatchers.set(seat, d);
+    return d;
+  }
 
   list(): ResidentProc[] { return [...this.procs.values()]; }
   eventsLog(): KeeperEvent[] { return [...this.events]; }
@@ -179,6 +226,11 @@ export class ResidentKeeper {
       if (!t) return;
       try {
         const obj = JSON.parse(t);
+        // M-2/M-3 接线: result 行喂 dispatcher（result 到才释放·串轮防）
+        if (obj.type === 'result') {
+          const d = this.dispatchers.get(entry.seat);
+          if (d) d.feedProtocolLine(t);
+        }
         if (obj.type === 'system' && obj.subtype === 'init' && typeof obj.session_id === 'string') {
           // init 行 session_id=属主 id 真值（v1.1 §〇·live 进程持有为准）——sessionStore 对表更新
           if (obj.session_id !== procRef.entry.sessionId) {
@@ -250,6 +302,30 @@ export function main(argv: string[] = process.argv.slice(2)): void {
     if (e.mode === 'resident') keeper.start(e);
   }
   setInterval(() => keeper.checkAndRevive(), intervalMs); // 抖动=间隔面（实现段可加 jitter）
+
+  // 接线段 M-2 受理面: HTTP /deliver（keeper 独立宿主口·daemon 桥 resident 路由候重启窗激活）
+  const port = parseInt(process.env.B8_DISPATCH_PORT ?? '18719', 10);
+  import('node:http').then(({ createServer }) => {
+    const srv = createServer((rq, rs) => {
+      if (rq.method !== 'POST' || !rq.url?.startsWith('/deliver')) { rs.writeHead(404).end(); return; }
+      const chunks: Buffer[] = [];
+      rq.on('data', (c: Buffer) => chunks.push(c));
+      rq.on('end', () => {
+        try {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
+          if (typeof body.msgId !== 'string' || typeof body.content !== 'string') { rs.writeHead(400, {'content-type':'application/json'}).end(JSON.stringify({ok:false,error:'msgId_content_required'})); return; }
+          const rc = keeper.dispatch({ seat: String(body.seat ?? ''), msgId: body.msgId, nonce: String(body.nonce ?? ''), sourceSeat: String(body.sourceSeat ?? 'tos'), priority: (body.priority ?? 'task'), content: body.content });
+          rs.writeHead(202, {'content-type':'application/json'}).end(JSON.stringify({ delivered_resident: rc.accepted, duplicate: rc.duplicate, msg_id: body.msgId, queued_position: rc.queuedPosition }));
+        } catch (e) {
+          rs.writeHead(500, {'content-type':'application/json'}).end(JSON.stringify({ ok: false, error: (e as Error).message }));
+        }
+      });
+    });
+    srv.listen(port, '127.0.0.1', () => {
+      try { writeFileSync(join(dirname(rosterPath), 'b8-dispatch-port.txt'), String(port), 'utf-8'); } catch {}
+    });
+    srv.on('error', () => { /* 口占静默（候勘形）*/ });
+  }).catch(() => {});
 }
 
 // ESM 直跑判主（tsx/node --import 形·require.main 不可用）
