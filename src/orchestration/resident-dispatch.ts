@@ -4,7 +4,8 @@
 // M-5: per-seat 独占序队列 CEO(0)>人工(1)>任务(2)>催办(3)——busy=入队回执（受理非拒·倒退防）
 // M-2: 两段形——受理即回 delivered_resident（202 口径·B7 同源）→result 到异步回写（journal+callbackUrl）
 // M-3: waiter 240s（梯 CLI 层·T-10 内层先完）超时→control_request interrupt→等 result（协议真值 error_during_execution）→释放席位→泵下一件
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, mkdirSync, writeFileSync, readFileSync, statSync, renameSync, existsSync, unlinkSync } from 'node:fs';
+import { gzipSync } from 'node:zlib';
 import { dirname } from 'node:path';
 
 export const PRIORITY = { ceo: 0, human: 1, task: 2, remind: 3 } as const;
@@ -50,6 +51,26 @@ export interface JournalRow {
   priority: PriorityName;
   event: 'accepted' | 'sent' | 'result' | 'interrupted' | 'timeout-interrupt' | 'duplicate';
   result?: string;
+  latency_ms?: number;      // B7: 投递→result 时延（result 事件行·冷热分报面）
+  cache_state?: 'cold' | 'warm'; // B7: 冷=席首投递（seq 1）/热=续投递（seq>1）——分列禁混报（token-metering 形）
+}
+
+// O8（B9-2）: journal 读面——坏行显式报错禁静默（坏行=手编/盘损外因·巡检与主测消费面）
+export function readJournalStrict(path: string): JournalRow[] {
+  const rows: JournalRow[] = [];
+  const raw = readFileSync(path, 'utf-8');
+  const badLines: string[] = [];
+  for (const [i, line] of raw.split('\n').entries()) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      rows.push(JSON.parse(t) as JournalRow);
+    } catch {
+      badLines.push(`L${i + 1}: ${t.slice(0, 80)}`);
+    }
+  }
+  if (badLines.length) throw new Error(`journal 坏行 ${badLines.length} 条（显式报错禁静默）: ${badLines.slice(0, 3).join(' | ')}`);
+  return rows;
 }
 
 export class DispatchJournal {
@@ -58,6 +79,18 @@ export class DispatchJournal {
     const full: JournalRow = { ts: new Date().toISOString(), ...row };
     try {
       mkdirSync(dirname(this.path), { recursive: true });
+      // O8 轮转: >10MB→gzip 压缩归档 .jsonl.gz（保留 3 代·崩溃证据不抹）
+      try {
+        const { statSync, renameSync, existsSync, unlinkSync } = require('node:fs') as typeof import('node:fs');
+        const { gzipSync } = require('node:zlib') as typeof import('node:zlib');
+        if (existsSync(this.path) && statSync(this.path).size > 10 * 1024 * 1024) {
+          const two = `${this.path}.2.gz`; if (existsSync(two)) unlinkSync(two);
+          const one = `${this.path}.1.gz`; if (existsSync(one)) renameSync(one, two);
+          const gz = gzipSync(readFileSync(this.path));
+          writeFileSync(`${this.path}.1.gz`, gz);
+          unlinkSync(this.path);
+        }
+      } catch { /* 轮转失败不阻写 */ }
       appendFileSync(this.path, JSON.stringify(full, ensureAsciiSafe(full)) + '\n', 'utf-8');
     } catch { /* 日志零阻断 */ }
   }
@@ -148,7 +181,8 @@ export class ResidentDispatcher {
       this.current = null;
       const result = r.result ?? (r.interrupted ? '(aborted)' : '(no-result)');
       this.resultsByMsgId.set(turn.req.msgId, result);
-      this.journal.append({ msgId: turn.req.msgId, seat: this.seat, delivery_form: 'resident-stream', session_id: this.stream.sessionId() ?? '', turn_seq: turn.seq, priority: turn.req.priority, event: r.interrupted ? 'interrupted' : 'result', result });
+      // B7 冷热分报: latency_ms（sentAt→result）+cache_state（seq 1=cold/续=warm）——分列禁混报
+      this.journal.append({ msgId: turn.req.msgId, seat: this.seat, delivery_form: 'resident-stream', session_id: this.stream.sessionId() ?? '', turn_seq: turn.seq, priority: turn.req.priority, event: r.interrupted ? 'interrupted' : 'result', result, latency_ms: turn.sentAt ? Date.now() - turn.sentAt : undefined, cache_state: turn.seq <= 1 ? 'cold' : 'warm' });
       this.opts.onResult?.(turn.req.msgId, result);
       this.pump(); // 释放→队列下一件（M-3 串轮防：result 到了才泵）
     };

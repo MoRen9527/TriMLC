@@ -6,7 +6,7 @@
 // 零触现役: m-rdt 现役 keeper 任务零改——本件新 roster 面·验证用独立测试席名
 
 import { execSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
@@ -44,12 +44,19 @@ export function atomicWriteJson(path: string, doc: unknown): void {
   renameSync(tmp, path); // 同卷原子
 }
 
+// O7（B9-2）: 坏文件防覆盖——坏 JSON→rename 备份（.bad-<ts>）+拒载 fail-closed·禁缺省重写覆盖坏档
 export function loadRoster(path: string): RosterDoc {
   if (existsSync(path)) {
     try {
       const doc = JSON.parse(readFileSync(path, 'utf-8')) as RosterDoc;
       if (Array.isArray(doc.seats)) return doc;
-    } catch { /* fallthrough → 缺省重写 */ }
+      throw new Error('roster seats 非数组');
+    } catch (e) {
+      // 坏档备份保留（崩溃/损坏证据不抹）+拒载（调用方零席=拒绝服务显式面）
+      const bad = `${path}.bad-${Date.now()}`;
+      try { renameSync(path, bad); } catch { /* 备份失败不遮原错 */ }
+      throw new Error(`roster 坏文件已隔离至 ${bad}: ${(e as Error).message}`);
+    }
   }
   return { version: 1, seats: [] };
 }
@@ -266,6 +273,11 @@ export class ResidentKeeper {
     return revived;
   }
 
+  /** O9: 全席优雅停（SIGTERM 面——stdin end→等自然退） */
+  shutdownAll(): void {
+    for (const seat of [...this.procs.keys()]) this.stop(seat);
+  }
+
   /** 停一席（身份化·优雅 stdin end→kill） */
   stop(seat: string): void {
     const p = this.procs.get(seat);
@@ -289,11 +301,28 @@ export class ResidentKeeper {
 // ── CLI main（keeper 宿主进程·pythonw/schtasks 跑 node bin 形） ──
 export function main(argv: string[] = process.argv.slice(2)): void {
   const rosterPath = argv[0] ?? join(process.env.TRIMLC_DATA_DIR ?? join(process.env.LOCALAPPDATA ?? '/tmp', 'trimlc'), 'seats-mresidents.json');
-  const intervalMs = Math.max(15_000, parseInt(process.env.B8_KEEPER_INTERVAL_MS ?? '30000', 10));
+  // O9（B9-2 兜底三律）: 阈值 env 供值·非法输入 fail-closed 拒启（禁静默缺省）
+  const rawInterval = process.env.B8_KEEPER_INTERVAL_MS ?? '30000';
+  const intervalMs = parseInt(rawInterval, 10);
+  if (!Number.isFinite(intervalMs) || intervalMs < 15_000) {
+    throw new Error(`B8_KEEPER_INTERVAL_MS 非法（${rawInterval}）——须 ≥15000 数字（fail-closed 拒启·兜底三律）`);
+  }
+  const rawWaiter = process.env.B8_WAITER_MS ?? '';
+  if (rawWaiter && (!Number.isFinite(parseInt(rawWaiter, 10)) || parseInt(rawWaiter, 10) <= 0)) {
+    throw new Error(`B8_WAITER_MS 非法（${rawWaiter}）——须正整数（fail-closed）`);
+  }
   const keeper = new ResidentKeeper(rosterPath, resolveClaudeBin(), (e) => {
     // 事件落日志（保活面可见性）
     try {
       const logPath = join(dirname(rosterPath), 'b8-resident-keeper.log');
+      // O7 日志轮转: >5MB→.1 轮转（保留 2 代·崩溃证据不抹只挪）
+      try {
+        if (existsSync(logPath) && statSync(logPath).size > 5 * 1024 * 1024) {
+          const one = `${logPath}.1`;
+          if (existsSync(one)) { const two = `${logPath}.2`; if (existsSync(two)) rmSync(two); renameSync(one, two); }
+          renameSync(logPath, one);
+        }
+      } catch { /* 轮转失败不阻写 */ }
       writeFileSync(logPath, `[${e.ts}] ${e.kind} ${e.seat} ${e.detail ?? ''}\n`, { flag: 'a', encoding: 'utf-8' });
     } catch { /* 日志零阻断 */ }
   });
@@ -302,6 +331,7 @@ export function main(argv: string[] = process.argv.slice(2)): void {
     if (e.mode === 'resident') keeper.start(e);
   }
   setInterval(() => keeper.checkAndRevive(), intervalMs); // 抖动=间隔面（实现段可加 jitter）
+  gracefulShutdown(keeper);
 
   // 接线段 M-2 受理面: HTTP /deliver（keeper 独立宿主口·daemon 桥 resident 路由候重启窗激活）
   const port = parseInt(process.env.B8_DISPATCH_PORT ?? '18719', 10);
@@ -326,6 +356,16 @@ export function main(argv: string[] = process.argv.slice(2)): void {
     });
     srv.on('error', () => { /* 口占静默（候勘形）*/ });
   }).catch(() => {});
+}
+
+// O9（B9-2）: SIGTERM/SIGINT 优雅关闭——停席 stdin end→journal/log flush→退（禁硬杀丢档）
+export function gracefulShutdown(keeper: ResidentKeeper): void {
+  const handler = () => {
+    try { keeper.shutdownAll(); } catch { /* 关闭面零阻断 */ }
+    process.exit(0);
+  };
+  process.on('SIGTERM', handler);
+  process.on('SIGINT', handler);
 }
 
 // ESM 直跑判主（tsx/node --import 形·require.main 不可用）
