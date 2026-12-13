@@ -16,7 +16,7 @@ import { request as httpsRequest } from 'node:https';
 import { timingSafeEqual } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join as pathJoin } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import type { TriLCEnv } from '../config/env.js';
 import { resolveWeeklyPlaneRoot } from '../project/weekly-plane-root.js';
@@ -2711,7 +2711,7 @@ export function createTriLCApp(env: TriLCEnv) {
           try {
             const chunks: Buffer[] = [];
             for await (const chunk of req) chunks.push(chunk as Buffer);
-            let body: { message?: unknown; timeoutMs?: unknown };
+            let body: { message?: unknown; timeoutMs?: unknown; priority?: unknown };
             try {
               body = JSON.parse(Buffer.concat(chunks).toString('utf-8') || '{}');
             } catch {
@@ -2740,7 +2740,7 @@ export function createTriLCApp(env: TriLCEnv) {
             // mode 面=seats-mresidents.json（keeper roster）——fork 席照旧零变（纯加法）
             const residentRoute = (() => {
               try {
-                const rp = join(process.env.TRIMLC_DATA_DIR ?? join(process.env.LOCALAPPDATA ?? '/tmp', 'trimlc'), 'seats-mresidents.json');
+                const rp = pathJoin(process.env.TRIMLC_DATA_DIR ?? pathJoin(process.env.LOCALAPPDATA ?? '/tmp', 'trimlc'), 'seats-mresidents.json');
                 if (!existsSync(rp)) return null;
                 const roster = JSON.parse(readFileSync(rp, 'utf-8')) as { seats?: Array<{ seat?: string; mode?: string }> };
                 const row = (roster.seats ?? []).find((x) => x.seat === lookupKey || x.seat === session.name);
@@ -2756,7 +2756,7 @@ export function createTriLCApp(env: TriLCEnv) {
                     const payload = JSON.stringify({
                       seat: residentRoute.seat, msgId, nonce: msgId.slice(-8), sourceSeat: 'tos',
                       priority: typeof body.priority === 'string' ? body.priority : 'task',
-                      content: body.message.trim(),
+                      content: String(body.message).trim(),
                     });
                     const rq = request({ hostname: '127.0.0.1', port: keeperPort, path: '/deliver', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }, timeout: 5000 }, (rs) => {
                       const cs: Buffer[] = [];

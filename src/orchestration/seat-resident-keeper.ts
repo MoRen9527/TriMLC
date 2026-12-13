@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join, dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
-import { ResidentDispatcher, DispatchJournal, type DispatchRequest, type PriorityName } from './resident-dispatch.ts';
+import { ResidentDispatcher, DispatchJournal, type DispatchRequest, type PriorityName } from './resident-dispatch.js';
 
 export type SeatMode = 'resident' | 'fork';
 
