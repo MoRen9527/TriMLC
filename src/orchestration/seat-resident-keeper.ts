@@ -145,6 +145,15 @@ export class ResidentKeeper {
   /** 接线段 M-2/3/4/5: 投递入口（受理面·dispatcher per-seat 独占） */
   dispatch(req: { seat: string; msgId: string; nonce: string; sourceSeat: string; priority: PriorityName; content: string }) {
     let d = this.dispatchers.get(req.seat);
+    const curProc = this.procs.get(req.seat);
+    // H-1 丙形主守卫（CTO 裁 334bd83d8）: pid 对表——代次切换漏重建路径（revive 外·含 keeper 重启收养/G-4）→甲形同路径重建+迁移
+    if (d && curProc && d.getPid() !== curProc.child.pid) {
+      const migrated = d.drainForMigration();
+      this.dispatchers.delete(req.seat);
+      d = this.buildDispatcher(req.seat, curProc);
+      if (migrated.length) d.ingestMigrated(migrated);
+      this.ev('revive', req.seat, `pid-mismatch rebuild: bound=${d.getPid()}`);
+    }
     if (!d) {
       const proc = this.procs.get(req.seat);
       if (!proc) return { accepted: false, duplicate: false, msgId: req.msgId, result: '(no-resident-process)' };
@@ -156,12 +165,14 @@ export class ResidentKeeper {
   private buildDispatcher(seat: string, proc: ResidentProc): ResidentDispatcher {
     const existing = this.dispatchers.get(seat);
     if (existing) return existing;
+    const procRef = proc;
     const stream = {
       write: (line: string): boolean => {
-        try { proc.child.stdin.write(line); return true; } catch { return false; }
+        try { procRef.child.stdin.write(line); return true; } catch { return false; }
       },
-      sessionId: () => proc.entry.sessionId,
-      alive: () => !proc.child.killed && proc.child.exitCode === null,
+      sessionId: () => procRef.entry.sessionId,
+      alive: () => !procRef.child.killed && procRef.child.exitCode === null,
+      pidOf: () => procRef.child.pid, // H-1 丙形: 绑定 pid 对表面
     };
     const d = new ResidentDispatcher(seat, stream, this.journal, {
       onResult: (msgId, result) => {
@@ -265,6 +276,17 @@ export class ResidentKeeper {
         if (r.ok && this.procs.has(e.seat)) {
           const p = this.procs.get(e.seat)!;
           p.restarts = (cur?.restarts ?? 0) + 1;
+          // H-1 甲形主修（CTO 裁 334bd83d8 钉 1·2·3）: revive 完成确认后——旧 dispatcher 队列件+current 迁移（exit→revive 窗口内投递不丢不拒·迁移 journal 逐条）
+          const oldD = this.dispatchers.get(e.seat);
+          if (oldD) {
+            const migrated = oldD.drainForMigration();
+            this.dispatchers.delete(e.seat);
+            const newD = this.buildDispatcher(e.seat, p);
+            if (migrated.length) {
+              newD.ingestMigrated(migrated);
+              this.ev('revive', e.seat, `迁移 ${migrated.length} 件（carry-over）`);
+            }
+          }
           revived.push(e.seat);
           this.ev('revive', e.seat, `restarts=${p.restarts}`);
         }

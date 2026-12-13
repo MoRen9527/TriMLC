@@ -49,7 +49,7 @@ export interface JournalRow {
   session_id: string;
   turn_seq: number;
   priority: PriorityName;
-  event: 'accepted' | 'sent' | 'result' | 'interrupted' | 'timeout-interrupt' | 'duplicate';
+  event: 'accepted' | 'sent' | 'result' | 'interrupted' | 'timeout-interrupt' | 'duplicate' | 'migrated' | 'pid-mismatch';
   result?: string;
   latency_ms?: number;      // B7: 投递→result 时延（result 事件行·冷热分报面）
   cache_state?: 'cold' | 'warm'; // B7: 冷=席首投递（seq 1）/热=续投递（seq>1）——分列禁混报（token-metering 形）
@@ -103,6 +103,7 @@ interface PendingTurn {
   seq: number;
   sentAt: number;
   waiterMs: number;
+  timer?: NodeJS.Timeout; // H-1 修形: drain 迁移面 clearTimeout 防 event loop 挂（D-H1-2 实锚）
   resolve: (r: { ok: boolean; result?: string; interrupted?: boolean }) => void;
 }
 
@@ -110,6 +111,7 @@ export interface StreamHandle {
   write(line: string): boolean;   // 信封写 stdin（false=流毁·受理面拒）
   sessionId(): string | undefined;
   alive(): boolean;
+  pidOf(): number | undefined;    // H-1 丙形守卫: 现役子进程 pid（绑定对表面）
 }
 
 /** M-4 去重 map+M-5 队列+M-2/3 泵——per-seat 一实例（独占序） */
@@ -120,12 +122,24 @@ export class ResidentDispatcher {
   private turnSeq = 0;
   private interruptSent = false;
 
+  private boundPid: number | undefined; // H-1 甲形: 创建时绑定 pid（丙形对表面）
+
   constructor(
     private seat: string,
     private stream: StreamHandle,
     private journal: DispatchJournal,
     private opts: { waiterMs?: number; onResult?: (msgId: string, result: string) => void } = {},
-  ) {}
+  ) {
+    this.boundPid = this.stream.pidOf();
+  }
+
+  getPid(): number | undefined { return this.boundPid; }
+
+  /** H-1 丙形守卫: pid 对表——不一致=true（代次切换漏重建·调用方走甲形重建路径） */
+  pidMismatch(): boolean {
+    const cur = this.stream.pidOf();
+    return this.boundPid !== undefined && cur !== undefined && this.boundPid !== cur;
+  }
 
   /** M-2 受理面: 去重查→入队→受理回执（202 口径） */
   accept(req: DispatchRequest, waiterMs = this.opts.waiterMs ?? WAITER_MS_DEFAULT): DispatchReceipt {
@@ -158,6 +172,13 @@ export class ResidentDispatcher {
     this.current = turn;
     this.interruptSent = false;
     const envelope = buildEnvelope(turn.req.msgId, turn.req.nonce, turn.req.sourceSeat, turn.req.content);
+    // H-1 丙形纵深: 写前 pid 断言——mismatch→journal pid-mismatch+拒写（件留队列候重建路径）
+    if (this.pidMismatch()) {
+      this.journal.append({ msgId: turn.req.msgId, seat: this.seat, delivery_form: 'resident-stream', session_id: this.stream.sessionId() ?? '', turn_seq: turn.seq, priority: turn.req.priority, event: 'pid-mismatch' });
+      this.current = null;
+      this.queue.unshift(turn); // 件回队首（重建路径候）
+      return;
+    }
     const okWrite = this.stream.write(JSON.stringify({ type: 'user', message: { role: 'user', content: envelope }, session_id: '', parent_tool_use_id: null }) + '\n');
     this.journal.append({ msgId: turn.req.msgId, seat: this.seat, delivery_form: 'resident-stream', session_id: this.stream.sessionId() ?? '', turn_seq: turn.seq, priority: turn.req.priority, event: 'sent' });
     if (!okWrite) {
@@ -176,11 +197,13 @@ export class ResidentDispatcher {
         this.journal.append({ msgId: turn.req.msgId, seat: this.seat, delivery_form: 'resident-stream', session_id: this.stream.sessionId() ?? '', turn_seq: turn.seq, priority: turn.req.priority, event: 'timeout-interrupt' });
       }
     }, turn.waiterMs);
+    turn.timer = timer;
     turn.resolve = (r) => {
       clearTimeout(timer);
       this.current = null;
       const result = r.result ?? (r.interrupted ? '(aborted)' : '(no-result)');
-      this.resultsByMsgId.set(turn.req.msgId, result);
+      // H-1 修形: interrupted（process-exit 迁移形）=未答件零回执——零 map.set（同 msg_id 迁移重入队零挡·D1 语义）
+      if (!r.interrupted) this.resultsByMsgId.set(turn.req.msgId, result);
       // B7 冷热分报: latency_ms（sentAt→result）+cache_state（seq 1=cold/续=warm）——分列禁混报
       this.journal.append({ msgId: turn.req.msgId, seat: this.seat, delivery_form: 'resident-stream', session_id: this.stream.sessionId() ?? '', turn_seq: turn.seq, priority: turn.req.priority, event: r.interrupted ? 'interrupted' : 'result', result, latency_ms: turn.sentAt ? Date.now() - turn.sentAt : undefined, cache_state: turn.seq <= 1 ? 'cold' : 'warm' });
       this.opts.onResult?.(turn.req.msgId, result);
@@ -207,4 +230,26 @@ export class ResidentDispatcher {
 
   queueDepth(): number { return this.queue.length + (this.current ? 1 : 0); }
   busy(): boolean { return this.current !== null; }
+
+  /** H-1 甲形迁移件①: 提取全部待运件（current 在途标 interrupted(process-exit) 后并入队首）——原 msg_id 按序 */
+  drainForMigration(): DispatchRequest[] {
+    const reqs: DispatchRequest[] = [];
+    if (this.current) {
+      const t = this.current;
+      this.current = null;
+      t.resolve({ ok: false, interrupted: true, result: '(process-exit·迁移重入队)' }); // timer 清+journal interrupted+零 map（重入队零挡）
+      reqs.push(t.req);
+    }
+    for (const t of this.queue.splice(0)) reqs.push(t.req);
+    return reqs;
+  }
+
+  /** H-1 甲形迁移件②: 迁移件按原序入新队（同 msg_id 重入队照 D1 原形·journal migrate 逐条） */
+  ingestMigrated(reqs: DispatchRequest[]): void {
+    for (const r of reqs) {
+      this.accept(r); // accept 面（去重/优先级/journal accepted）原形
+      this.journal.append({ msgId: r.msgId, seat: this.seat, delivery_form: 'resident-stream', session_id: this.stream.sessionId() ?? '', turn_seq: this.turnSeq, priority: r.priority, event: 'migrated' });
+    }
+    this.pump();
+  }
 }

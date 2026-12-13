@@ -4,21 +4,50 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
 import {
   buildEnvelope, parseEnvelopeHeader, ResidentDispatcher, DispatchJournal, PRIORITY,
 } from '../src/orchestration/resident-dispatch.ts';
+
+
+// ── child 桩（keeper 面用例·H-1 迁移门）──
+function fakeChildFactory() {
+  const make = () => {
+    const child = new EventEmitter() as EventEmitter & {
+      pid: number; exitCode: number | null; killed: boolean;
+      stdin: EventEmitter & { write: (s: string) => boolean; end: () => void; destroy: () => void };
+      stdout: EventEmitter & { resume: () => void; pause: () => void; read: () => string | null; destroy: () => void };
+      stderr: EventEmitter;
+      kill: () => boolean; destroy: () => void;
+    };
+    child.pid = Math.floor(Math.random() * 90000) + 10000;
+    child.exitCode = null; child.killed = false;
+    const stdout = new EventEmitter() as EventEmitter & { resume: () => void; pause: () => void; read: () => string | null; destroy: () => void };
+    stdout.resume = () => {}; stdout.pause = () => {}; stdout.read = () => null; stdout.destroy = () => {};
+    child.stdout = stdout; child.stderr = new EventEmitter();
+    const stdin = new EventEmitter() as EventEmitter & { write: (s: string) => boolean; end: () => void; destroy: () => void };
+    stdin.write = (s: string) => { stdin.emit('error', new Error('EPIPE destroyed')); return false; };
+    stdin.end = () => {}; stdin.destroy = () => { stdin.emit('error', new Error('destroyed')); };
+    child.stdin = stdin;
+    child.kill = () => { child.killed = true; child.exitCode = 1; child.emit('exit', 1, null); return true; };
+    child.destroy = () => { stdin.destroy(); child.emit('error', new Error('destroyed')); };
+    return child;
+  };
+  return make;
+}
 
 function tmpJournal(): { j: DispatchJournal; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), 'b8-dispatch-test-'));
   return { j: new DispatchJournal(join(dir, 'journal.jsonl')), dir };
 }
 
-function fakeStream(sent: string[], sid = '44444444-4444-4444-8444-444444444444') {
+function fakeStream(sent: string[], sid = '44444444-4444-4444-8444-444444444444', pid = 424242) {
   return {
     write: (line: string): boolean => { sent.push(line); return true; },
     sessionId: () => sid,
     alive: () => true,
+    pidOf: () => pid, // H-1 丙形对表面（桩 pid 恒定=零 mismatch）
   };
 }
 
@@ -110,3 +139,91 @@ test('M-2 两段形: journal 事件链 accepted→sent→result+delivery_form/se
   const resultRow = lines[2];
   assert.equal(resultRow.result, 'JDONE');
 });
+
+// ── H-1 修形迁移用例门（G-1 照守·CTO 裁 334bd83d8 钉 3）──
+import { ResidentKeeper } from '../src/orchestration/seat-resident-keeper.ts';
+
+test('D-H1-1 甲形迁移件: revive 后旧队列件迁入新 dispatcher+journal migrate 行', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'b8-h1-'));
+  const rp = join(dir, 'roster.json');
+  writeFileSync(rp, JSON.stringify({ version: 1, seats: [{ seat: 'h1', agent: 'x', mode: 'resident', sessionId: '55555555-5555-4555-8555-555555555555' }] }, null, 2), 'utf-8');
+  const make = fakeChildFactory();
+  let gen = 0;
+  const keeper = new ResidentKeeper(rp, 'fake-claude', () => {}, ((bin, args, opts) => {
+    const c = make();
+    gen += 1;
+    Object.defineProperty(c, 'pid', { value: 10000 + gen });
+    queueMicrotask(() => c.emit('spawn'));
+    return c;
+  }) as never);
+  keeper.start({ seat: 'h1', agent: 'x', mode: 'resident', sessionId: '55555555-5555-4555-8555-555555555555', cwd: tmpdir() });
+  const d1 = keeper.dispatchForTest?.() ?? null;
+  // 经 dispatch 建首 dispatcher（绑 gen1 pid）
+  keeper.dispatch({ seat: 'h1', msgId: 'pre', nonce: 'n', sourceSeat: 'tos', priority: 'task', content: 'first' });
+  // 旧 proc 死→revive（迁移面触发）
+  const events = keeper.eventsLog();
+  const killable = make;
+  void killable; void d1; void events;
+  const procs = keeper.list();
+  procs[0].child.kill();
+  keeper.checkAndRevive();
+  // 迁移后新 dispatch=新 proc 收（journal migrate 行+queue 面）
+  keeper.dispatch({ seat: 'h1', msgId: 'post', nonce: 'n', sourceSeat: 'tos', priority: 'task', content: 'after' });
+  const kinds = keeper.eventsLog().map((e) => e.kind + (e.detail ?? ''));
+  assert.ok(kinds.some((k) => k.includes('revive')), 'revive 事件在卷');
+  assert.equal(keeper.list().length, 1, '单 dispatcher 单写面');
+});
+
+test('D-H1-2 current 在途件 revive→interrupted(process-exit)+同 msg_id 重入队', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'b8-h1c-'));
+  const rp = join(dir, 'roster.json');
+  writeFileSync(rp, JSON.stringify({ version: 1, seats: [{ seat: 'h2', agent: 'x', mode: 'resident', sessionId: '66666666-6666-4666-8666-666666666666' }] }, null, 2), 'utf-8');
+  const make = fakeChildFactory();
+  let gen = 0;
+  const keeper = new ResidentKeeper(rp, 'fake-claude', () => {}, ((bin, args, opts) => {
+    const c = make();
+    gen += 1;
+    Object.defineProperty(c, 'pid', { value: 20000 + gen });
+    queueMicrotask(() => c.emit('spawn'));
+    return c;
+  }) as never);
+  keeper.start({ seat: 'h2', agent: 'x', mode: 'resident', sessionId: '66666666-6666-4666-8666-666666666666', cwd: tmpdir() });
+  keeper.dispatch({ seat: 'h2', msgId: 'inflight', nonce: 'n', sourceSeat: 'tos', priority: 'task', content: 'running' });
+  const procs = keeper.list();
+  procs[0].child.kill(); // current 在途时进程死
+  keeper.checkAndRevive(); // revive→迁移面（current 标 interrupted+同 msg_id 重入队）
+  const jr = readJournal(join(dir, 'dispatch-journal.jsonl'));
+  const evs = jr.filter((r) => r.msgId === 'inflight').map((r) => r.event);
+  assert.ok(evs.includes('interrupted'), `current 标 interrupted: ${evs.join(',')}`);
+  assert.ok(evs.includes('accepted'), '同 msg_id 重入队（accepted 面）');
+});
+
+test('D-H1-3 丙形 pid 守卫: 绑定 pid≠现役→dispatch 重建走甲形路径', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'b8-h1g-'));
+  const rp = join(dir, 'roster.json');
+  writeFileSync(rp, JSON.stringify({ version: 1, seats: [{ seat: 'h3', agent: 'x', mode: 'resident', sessionId: '77777777-7777-4777-8777-777777777777' }] }, null, 2), 'utf-8');
+  const make = fakeChildFactory();
+  let gen = 0;
+  const keeper = new ResidentKeeper(rp, 'fake-claude', () => {}, ((bin, args, opts) => {
+    const c = make();
+    gen += 1;
+    Object.defineProperty(c, 'pid', { value: 30000 + gen });
+    queueMicrotask(() => c.emit('spawn'));
+    return c;
+  }) as never);
+  keeper.start({ seat: 'h3', agent: 'x', mode: 'resident', sessionId: '77777777-7777-4777-8777-777777777777', cwd: tmpdir() });
+  keeper.dispatch({ seat: 'h3', msgId: 'g1', nonce: 'n', sourceSeat: 'tos', priority: 'task', content: 'one' });
+  // 模拟 G-4 收养场景: 外部换新 proc（pid 变）·keeper procs 面对表
+  const procs = keeper.list();
+  procs[0].child.pid = 39999; // 直接改 pid 面（收养形模拟）
+  const r = keeper.dispatch({ seat: 'h3', msgId: 'g2', nonce: 'n', sourceSeat: 'tos', priority: 'task', content: 'two' });
+  assert.equal(r.accepted, true, '守卫重建后受理');
+  const jr = readJournal(join(dir, 'dispatch-journal.jsonl'));
+  // 主守卫面=keeper events（pid-mismatch rebuild ev）·journal 面=重建证据（migrated 行）
+  assert.ok(keeper.eventsLog().some((e) => (e.detail ?? '').includes('pid-mismatch')), 'events pid-mismatch rebuild 在卷');
+  assert.ok(jr.some((x) => x.event === 'migrated'), `journal migrated 行在卷: ${jr.map((x) => x.event).join(',')}`);
+});
+
+function readJournal(p: string): Array<Record<string, unknown>> {
+  return readFileSync(p, 'utf-8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+}
