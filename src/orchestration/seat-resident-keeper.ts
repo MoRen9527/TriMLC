@@ -1,0 +1,256 @@
+// ── TriMLC M 面席位常驻管理器（B8-3 实现段·keeper 独立宿主形） ──
+// 真源: CTO v1.1 卷 cto-b8-2-arch-verdict-v11-20261213.md（§〇 属主形甲/裁③ roster mode/④两段形/D-6 钉死/D-7 三正形）
+// 形参考: TriRLC seat-sessions.ts（M-7 照抄缺陷防——D-7 三缺陷此件按正形内建）
+// 职责面: roster(mode per-seat) 读写/常驻进程保活+自动重拉自愈/D-6 钉死拉起/sessionStore 原子写
+// 范围外: 桥投递接线（B7 异步 202/D-4 信封去重/D-5 输入队列——候灰度扩席窗随批·daemon 接线同窗）
+// 零触现役: m-rdt 现役 keeper 任务零改——本件新 roster 面·验证用独立测试席名
+
+import { execSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { createInterface } from 'node:readline';
+
+export type SeatMode = 'resident' | 'fork';
+
+export interface SeatModeEntry {
+  seat: string;
+  agent: string;
+  mode: SeatMode;
+  sessionId?: string;      // sessionStore: 属主持有的会话 id（交接毕 keeper 持有）
+  cwd?: string;            // D-6 固定 cwd（缺省=TriMetaverse 检出）
+  permissionMode?: string; // D-6 显式权限（现役值勘缺的席=缺省不传·交接时对齐补录）
+  model?: string;          // D-6 显式模型（缺省=继承 settings 全局同源）
+}
+
+export interface RosterDoc {
+  version: number;
+  seats: SeatModeEntry[];
+}
+
+// v1.1 裁③: mode 值非法/缺 sessionStore/缺 agent 定义=拒启（不回落 fork 不冷起新档·D-6）
+export function validateEntry(e: SeatModeEntry): string | null {
+  if (e.mode !== 'resident' && e.mode !== 'fork') return `mode 非法: ${e.mode}`;
+  if (!e.agent) return '缺 agent 定义';
+  if (e.mode === 'resident' && !e.sessionId) return 'resident 缺 sessionStore(sessionId)——拒启（防纯 -n 新档·F-3）';
+  return null;
+}
+
+// D-7 用例3 正形: sessionStore/roster 原子写（tmp+rename·writeFileSync 直写=半写窗）
+export function atomicWriteJson(path: string, doc: unknown): void {
+  const tmp = `${path}.tmp-${randomUUID().slice(0, 8)}`;
+  writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', 'utf-8');
+  renameSync(tmp, path); // 同卷原子
+}
+
+export function loadRoster(path: string): RosterDoc {
+  if (existsSync(path)) {
+    try {
+      const doc = JSON.parse(readFileSync(path, 'utf-8')) as RosterDoc;
+      if (Array.isArray(doc.seats)) return doc;
+    } catch { /* fallthrough → 缺省重写 */ }
+  }
+  return { version: 1, seats: [] };
+}
+
+// D-6 钉死形: 显式 --agent/--verbose/固定 cwd/清 ANTHROPIC 四变量；--permission-mode/--model 仅 roster 显式时传；
+// resume=非 fork 续原档（--fork-session 零用——属主模型）
+export function buildResumeArgs(e: SeatModeEntry): string[] {
+  const args = [
+    '-p', '--resume', e.sessionId as string,
+    '--input-format', 'stream-json', '--output-format', 'stream-json',
+    '--verbose', '--agent', e.agent, '-n', e.seat,
+  ];
+  if (e.permissionMode) args.push('--permission-mode', e.permissionMode);
+  if (e.model) args.push('--model', e.model);
+  return args;
+}
+
+export function clearEnvForSpawn(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean = { ...env };
+  for (const k of ('ANTHROPIC_MODEL,ANTHROPIC_SMALL_FAST_MODEL,ANTHROPIC_DEFAULT_HAIKU_MODEL,ANTHROPIC_DEFAULT_SONNET_MODEL').split(',')) {
+    delete clean[k];
+  }
+  return clean;
+}
+
+export function defaultCwd(): string {
+  return process.env.TRIMLC_PROJECT_ROOT ?? process.cwd();
+}
+
+// Windows: claude 真身=claude.exe（native build·D-8 钉死形）——CMD 壳 spawn EINVAL（Node 强制 shell 面·实锚 2026-12-13）
+// 解析序: TRIMLC_CLAUDE_BIN env → npm 全局 claude.exe → PATH claude.exe → PATH claude.CMD（回退·spawn 时配 shell）
+export function resolveClaudeBin(): string {
+  const p = process.env.TRIMLC_CLAUDE_BIN;
+  if (p) return p;
+  if (process.platform === 'win32') {
+    const dirs = (process.env.PATH ?? '').split(';').map((d) => d.trim()).filter(Boolean);
+    const candidates: string[] = [];
+    try {
+      const g = execSync('npm root -g', { encoding: 'utf8', timeout: 8000 }).trim();
+      candidates.push(join(dirname(g), '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'));
+      candidates.push(join(g, '@anthropic-ai', 'claude-code', 'bin', 'claude.exe'));
+    } catch { /* npm 面缺则跳 */ }
+    for (const dir of dirs) {
+      candidates.push(join(dir, 'claude.exe'));
+      candidates.push(join(dir, 'claude.CMD'));
+    }
+    for (const c of candidates) if (existsSync(c)) return c;
+  }
+  return 'claude';
+}
+
+function needsShell(bin: string): boolean {
+  const b = bin.toLowerCase();
+  return b.endsWith('.cmd') || b.endsWith('.bat');
+}
+
+interface ResidentProc {
+  child: ChildProcessWithoutNullStreams;
+  entry: SeatModeEntry;   // 身份闭包: exit 回调以此核身份（D-7 用例1）
+  startedAt: number;
+  restarts: number;
+  lastError?: string;
+}
+
+export interface KeeperEvent {
+  ts: string;
+  kind: 'spawn' | 'exit' | 'stale-exit' | 'revive' | 'refuse' | 'stdin-error';
+  seat: string;
+  detail?: string;
+}
+
+export class ResidentKeeper {
+  private procs = new Map<string, ResidentProc>();
+  private events: KeeperEvent[] = [];
+  constructor(
+    private rosterPath: string,
+    private claudeBin: string = process.env.TRIMLC_CLAUDE_BIN ?? 'claude',
+    private logSink: (e: KeeperEvent) => void = () => {},
+    private spawnFn: typeof spawn = spawn, // 测试注入面（D-7 用例零真进程）
+  ) {}
+
+  list(): ResidentProc[] { return [...this.procs.values()]; }
+  eventsLog(): KeeperEvent[] { return [...this.events]; }
+  private ev(kind: KeeperEvent['kind'], seat: string, detail?: string): void {
+    const e: KeeperEvent = { ts: new Date().toISOString(), kind, seat, detail };
+    this.events.push(e);
+    this.logSink(e);
+  }
+
+  /** 拉起一席（resident·sessionStore 必有——validateEntry 拒启面） */
+  start(entry: SeatModeEntry): { ok: boolean; error?: string } {
+    const bad = validateEntry(entry);
+    if (bad) { this.ev('refuse', entry.seat, bad); return { ok: false, error: bad }; }
+    if (this.procs.has(entry.seat)) return { ok: true }; // 已在役（幂等）
+    const child = this.spawnFn(this.claudeBin, buildResumeArgs(entry), {
+      cwd: entry.cwd ?? defaultCwd(),
+      env: clearEnvForSpawn(process.env),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: needsShell(this.claudeBin), // CMD 壳回退面（exe 直跑=主形零壳·D-8）
+    }) as ChildProcessWithoutNullStreams;
+    const proc: ResidentProc = { child, entry: { ...entry }, startedAt: Date.now(), restarts: 0 };
+    this.procs.set(entry.seat, proc);
+    this.ev('spawn', entry.seat, `pid=${child.pid} resume=${entry.sessionId}`);
+
+    // D-7 用例2 正形: stdin/child 挂 error 监听（EPIPE/写毁不炸宿主）
+    const onErr = (err: Error) => { proc.lastError = err.message; this.ev('stdin-error', entry.seat, err.message); };
+    child.stdin.on('error', onErr);
+    child.on('error', onErr);
+
+    // D-7 用例1 正形: exit 回调按进程身份核删（迟到旧 exit 不删新 proc）
+    const procRef = proc;
+    child.on('exit', () => {
+      const cur = this.procs.get(entry.seat);
+      if (cur === procRef) {
+        this.procs.delete(entry.seat);
+        this.ev('exit', entry.seat, `pid=${procRef.child.pid} restarts=${procRef.restarts}`);
+        this.persistSession(entry.seat, procRef.entry.sessionId as string); // sessionStore 保持（重拉 resume 同 id）
+      } else {
+        this.ev('stale-exit', entry.seat, `迟到旧 exit pid=${procRef.child.pid}·现役=${cur?.child.pid}——不删`);
+      }
+    });
+
+    // stdout 消费（保活面·协议解析/投递=桥面候批——落 events 摘要）
+    const rl = createInterface({ input: child.stdout, terminal: false });
+    rl.on('line', (line: string) => {
+      const t = line.trim();
+      if (!t) return;
+      try {
+        const obj = JSON.parse(t);
+        if (obj.type === 'system' && obj.subtype === 'init' && typeof obj.session_id === 'string') {
+          // init 行 session_id=属主 id 真值（v1.1 §〇·live 进程持有为准）——sessionStore 对表更新
+          if (obj.session_id !== procRef.entry.sessionId) {
+            procRef.entry.sessionId = obj.session_id;
+            this.persistSession(entry.seat, obj.session_id);
+            this.ev('spawn', entry.seat, `init 对表: sessionStore→${obj.session_id}`);
+          }
+        }
+      } catch { /* 非 JSON 行容忍跳过 */ }
+    });
+    return { ok: true };
+  }
+
+  /** 检活+自愈: mode=resident 席进程死→抖动重拉 resume 同 id（自动形·临时进程形防） */
+  checkAndRevive(): string[] {
+    const revived: string[] = [];
+    const roster = loadRoster(this.rosterPath);
+    for (const e of roster.seats) {
+      if (e.mode !== 'resident') continue;
+      const cur = this.procs.get(e.seat);
+      const alive = cur && !cur.child.killed && cur.child.exitCode === null;
+      if (!alive) {
+        const merged: SeatModeEntry = { ...e, sessionId: cur?.entry.sessionId ?? e.sessionId };
+        const r = this.start(merged);
+        if (r.ok && this.procs.has(e.seat)) {
+          const p = this.procs.get(e.seat)!;
+          p.restarts = (cur?.restarts ?? 0) + 1;
+          revived.push(e.seat);
+          this.ev('revive', e.seat, `restarts=${p.restarts}`);
+        }
+      }
+    }
+    return revived;
+  }
+
+  /** 停一席（身份化·优雅 stdin end→kill） */
+  stop(seat: string): void {
+    const p = this.procs.get(seat);
+    if (!p) return;
+    try { p.child.stdin.end(); } catch { /* 已闭 */ }
+    const ref = p;
+    setTimeout(() => { try { if (this.procs.get(seat) === ref) ref.child.kill(); } catch { /* gone */ } }, 5000);
+  }
+
+  /** sessionStore 落盘（原子·交接毕 keeper 持有——v1.1 §〇） */
+  persistSession(seat: string, sessionId: string): void {
+    const roster = loadRoster(this.rosterPath);
+    const row = roster.seats.find((s) => s.seat === seat);
+    if (!row) return;
+    row.sessionId = sessionId;
+    mkdirSync(dirname(this.rosterPath), { recursive: true });
+    atomicWriteJson(this.rosterPath, roster);
+  }
+}
+
+// ── CLI main（keeper 宿主进程·pythonw/schtasks 跑 node bin 形） ──
+export function main(argv: string[] = process.argv.slice(2)): void {
+  const rosterPath = argv[0] ?? join(process.env.TRIMLC_DATA_DIR ?? join(process.env.LOCALAPPDATA ?? '/tmp', 'trimlc'), 'seats-mresidents.json');
+  const intervalMs = Math.max(15_000, parseInt(process.env.B8_KEEPER_INTERVAL_MS ?? '30000', 10));
+  const keeper = new ResidentKeeper(rosterPath, resolveClaudeBin(), (e) => {
+    // 事件落日志（保活面可见性）
+    try {
+      const logPath = join(dirname(rosterPath), 'b8-resident-keeper.log');
+      writeFileSync(logPath, `[${e.ts}] ${e.kind} ${e.seat} ${e.detail ?? ''}\n`, { flag: 'a', encoding: 'utf-8' });
+    } catch { /* 日志零阻断 */ }
+  });
+  const roster = loadRoster(rosterPath);
+  for (const e of roster.seats) {
+    if (e.mode === 'resident') keeper.start(e);
+  }
+  setInterval(() => keeper.checkAndRevive(), intervalMs); // 抖动=间隔面（实现段可加 jitter）
+}
+
+// ESM 直跑判主（tsx/node --import 形·require.main 不可用）
+if (process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('seat-resident-keeper.ts')) main();
