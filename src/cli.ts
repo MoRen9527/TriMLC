@@ -37,7 +37,6 @@ Commands:
   restart            Restart daemon (stop → start)    trimlc restart [--port 8713]
   status             Show daemon status               trimlc status [--port 8713]
   run                Run daemon in foreground         trimlc run [--port 8713]
-  chat               Start TUI chat (auto-starts daemon) trimlc chat [--port 8713] [--agent &lt;id&gt;] [--resume &lt;id&gt;] [--permission-mode &lt;mode&gt;]
   list-sessions      List all saved sessions            trimlc list-sessions [--port 8713]
   session compact    Compact a session's messages         trimlc session compact <id>
   install-service    Register as Windows Service       trimlc install-service [--name TriLC] [--displayName "..."]
@@ -55,7 +54,6 @@ Options:
   --port <n>          Port for HTTP server (default: ${DEFAULT_PORT})
   --name <s>          Windows Service name (default: ${DEFAULT_SERVICE_NAME})
   --displayName <s>   Windows Service display name
-  --agent <id>        Agent contract ID for chat (e.g. ceo-chief-of-staff)
   --resume <id>       Resume a previous session by ID
   --list-sessions     List all saved sessions
   --permission-mode <mode>  Permission mode (default/acceptEdits/auto/dontAsk/bypass/plan)
@@ -450,139 +448,6 @@ async function cmdRun(port: number, permissionMode?: string, allowRules?: string
   await import('./index.js');
 }
 
-// ── TUI Chat command ──
-
-async function cmdChat(port: number, agent?: string, resume?: string, permissionMode?: string, allowRules?: string[], denyRules?: string[], addDirs?: string[], printMode?: boolean): Promise<void> {
-  // Step 1: healthz check
-  const health = await healthCheck(port);
-
-  if (!health.ok) {
-    console.log('[trilc] daemon not running, auto-starting...');
-    // Kill any stale daemon occupying the port but not responding.
-    // REQ-018: confirm the process actually exited (poll) before removing
-    // the PID file; escalate to SIGKILL only after the wait timeout.
-    const existingPid = await readPid();
-    if (existingPid !== null && isProcessAlive(existingPid)) {
-      console.log(`[trilc] stale daemon detected (pid=${existingPid}), killing...`);
-      try { process.kill(existingPid, 'SIGTERM'); } catch {}
-      const exited = await waitProcessExit(existingPid, 5000);
-      if (!exited) {
-        try { process.kill(existingPid, 'SIGKILL'); } catch { /* already gone */ }
-        await waitProcessExit(existingPid, 3000);
-      }
-      await removePidFile();
-    }
-  }
-
-  // Step 2: ensure daemon is running
-  await cmdStart(port, permissionMode, allowRules, denyRules, addDirs, printMode);
-
-  // Step 3: wait for daemon to be ready (poll up to 30s)
-  const startTime = Date.now();
-  const maxWaitMs = 30000;
-  const pollIntervalMs = 5000;
-
-  while (Date.now() - startTime < maxWaitMs) {
-    const check = await healthCheck(port);
-    if (check.ok) {
-      console.log('[trilc] daemon ready, starting TUI...');
-      break;
-    }
-    await new Promise((r) => setTimeout(r, pollIntervalMs));
-  }
-
-  // Step 4: final healthz check
-  const finalCheck = await healthCheck(port);
-  if (!finalCheck.ok) {
-    console.error(`[trilc] daemon failed to start within ${maxWaitMs / 1000}s`);
-    process.exit(1);
-  }
-
-  // Step 4.5: fetch notifications (REQ-021) — pass via TUI options (no console.log
-  // before TUI; Ink needs clean terminal state for first paint).
-  const notificationMessages: Array<{ role: 'assistant'; content: string }> = [];
-  try {
-    const notifUrl = `http://127.0.0.1:${port}/internal/v1/notifications`;
-    const notifRes = await fetch(notifUrl);
-    const notifJson = await notifRes.json() as { ok?: boolean; notifications?: Array<{ title: string; body?: string }> };
-    if (notifJson.ok && notifJson.notifications?.length) {
-      for (const n of notifJson.notifications) {
-        const line = `📬 ${n.title}${n.body ? ': ' + n.body.slice(0, 120) : ''}`;
-        notificationMessages.push({ role: 'assistant', content: line });
-      }
-    }
-  } catch { /* notifications are best-effort */ }
-
-  // Step 5: if resume, fetch session from daemon
-  let resumeOpts: { sessionId?: string; messages?: Array<{ role: 'user' | 'assistant'; content: string }>; systemPrompt?: string } | undefined;
-  if (resume) {
-    try {
-      const fetchUrl = `http://127.0.0.1:${port}/internal/v1/sessions/${resume}`;
-      const res = await fetch(fetchUrl);
-      const json = await res.json() as { ok: boolean; session?: { id: string }; messages?: Array<{ role: string; content: string | null }> };
-      if (json.ok && json.messages) {
-        const msgs = json.messages
-          .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content)
-          .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content! }));
-        resumeOpts = { sessionId: resume, messages: msgs };
-        console.log(`[trilc] resumed session ${resume} with ${msgs.length} messages`);
-      } else {
-        console.error(`[trilc] session ${resume} not found or has no messages`);
-        process.exit(1);
-      }
-    } catch (err) {
-      console.error(`[trilc] failed to fetch session ${resume}:`, (err as Error).message);
-      process.exit(1);
-    }
-  }
-
-  // i2-2 §五 叙事态下线：hb_company-onboarding auto-resume 分支已移除。
-  // 结构化 init 流程取代叙事 auto-resume（同 release 一次性，无并存期）。
-
-  // i2-2 §四.2：chat 模式启动时 chain/status 呈初始化阶段 → init 模式文本化
-  // 流程（编号多选 + 命名问答 + 汇总确认 + assemble 提交）。员工 --agent 会话
-  // 路径不动；流程只渲染 + 发 daemon 端点指令（零本地执行）。
-  if (!agent) {
-    try {
-      const { runInitCliFlow } = await import('./company/init-cli-flow.js');
-      console.log('[trilc:init] 提示：任意阶段想重来，退出后运行 trilc chat reset（或 trilc chat reset --include-project 同时清项目关联）');
-      const flow = await runInitCliFlow(port);
-      // 2026-08-16 CEO UX：链在 selfcheck 未触发即跳过 → 留在 shell（不进 TUI 聊天）
-      if (flow.outcome === 'skipped' && String(flow.detail || '').includes('selfcheck not triggered')) {
-        console.log('[trilc:init] 未触发自检 — 退出（回到终端；trilc chat 随时再进）。');
-        return;
-      }
-      if (flow.outcome === 'assembled') {
-        console.log('\n[trilc] 公司开张完成 ✓ — 自动衔接项目初始化…');
-        // v2.1 衔接（2026-08-16）：开张后链态已 project-link——直接串联项目流程（免重启 chat）
-        const { runInitCliFlow: continueFlow } = await import('./company/init-cli-flow.js');
-        const next = await continueFlow(port);
-        console.log(`[trilc] 项目流程结束（outcome=${next.outcome}）— 五维同步/确认请重新运行 trilc chat 继续。`);
-      }
-    } catch (err) {
-      console.warn('[trilc] init cli flow failed, falling back to chat:', (err as Error).message);
-    }
-  }
-
-  // Step 6: start TUI
-  if (agent) console.log(`[trilc] agent: ${agent}`);
-  try {
-    const { startTUI } = await import('./tui/render.js');
-    // REQ-021: pass notifications as initial assistant messages (clean terminal,
-    // no console.log before Ink's first paint)
-    const opts = resumeOpts
-      ? { ...resumeOpts, messages: [...notificationMessages, ...(resumeOpts.messages ?? [])] }
-      : { messages: notificationMessages };
-    const root = await startTUI(opts);
-    await root.waitUntilExit();
-      // 2026-08-16 CEO UX：/exit 花屏——退出时 ANSI 清屏 + 光标复位（Ink 残留边框清理）
-      process.stdout.write('[2J[H[0J');
-    console.log('[trilc] TUI closed.');
-  } catch (err) {
-    console.error('[trilc] TUI error:', (err as Error).message);
-  }
-  process.exit(0);
-}
 
 // ── Windows Service commands (admin required) ──
 
@@ -737,7 +602,6 @@ async function cmdListSessions(port: number): Promise<void> {
         for (const s of json.sessions) {
           console.log(`${s.id.padEnd(28)} ${s.status.padEnd(10)} ${s.createdAt}`);
         }
-        console.log(`\nResume a session: trilc chat --resume <id>`);
       }
     } else {
       console.log('No sessions available.');
@@ -1375,9 +1239,6 @@ const { command, port, serviceName, displayName, agent, resume, listSessions, pe
       break;
     case 'run':
       await cmdRun(port, permissionMode, allowRules, denyRules, addDirs, printMode);
-      break;
-    case 'chat':
-      await cmdChat(port, agent, resume, permissionMode, allowRules, denyRules, addDirs, printMode);
       break;
     case 'company': {
       // REQ-017: debug reset — wipe company state + workspace skeleton for re-onboarding

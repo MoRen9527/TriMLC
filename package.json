@@ -19,14 +19,9 @@
     "test": "node --import tsx --test test/**/*.test.ts"
   },
   "dependencies": {
-    "@alcalzone/ansi-tokenize": "^0.2.5",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@tricompany/agent-core": "file:../TriCompany/packages/agent-core",
     "@trimetaverse/tricode": "file:../TriCode",
-    "auto-bind": "^5.0.1",
-    "bidi-js": "^1.0.3",
-    "chalk": "^5.6.2",
-    "cli-boxes": "^4.0.1",
     "code-excerpt": "^4.0.0",
     "croner": "^10.0.1",
     "emoji-regex": "^10.6.0",
@@ -36,7 +31,6 @@
     "koffi": "^3.3.3",
     "lodash-es": "^4.18.1",
     "marked": "^15.0.12",
-    "react": "^19.2.8",
     "react-reconciler": "^0.31.0",
     "semver": "^7.8.5",
     "signal-exit": "^4.1.0",
@@ -48,13 +42,11 @@
     "usehooks-ts": "^3.1.1",
     "wrap-ansi": "^10.0.0",
     "yaml": "^2.9.0",
-    "yoga-layout": "npm:yoga-layout-prebuilt@^1.10.0",
     "yoga-layout-prebuilt": "^1.10.0",
     "@tricompany/local-runtime": "file:../TriLocalRuntime"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "@types/react": "^19.2.17",
     "@types/react-reconciler": "^0.33.0",
     "tsx": "^4.20.5",
     "typescript": "^5.9.2"
