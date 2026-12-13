@@ -15,7 +15,8 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { timingSafeEqual } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { writeFile } from 'node:fs/promises';
 import type { TriLCEnv } from '../config/env.js';
 import { resolveWeeklyPlaneRoot } from '../project/weekly-plane-root.js';
@@ -2735,6 +2736,49 @@ export function createTriLCApp(env: TriLCEnv) {
             const timeoutMs = typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs)
               ? Math.min(Math.max(body.timeoutMs, 30_000), 600_000)
               : 120_000;
+            // ── B8-3 接线段: resident 席路由→keeper v3 HTTP /deliver（202 受理面·M-2 两段形） ──
+            // mode 面=seats-mresidents.json（keeper roster）——fork 席照旧零变（纯加法）
+            const residentRoute = (() => {
+              try {
+                const rp = join(process.env.TRIMLC_DATA_DIR ?? join(process.env.LOCALAPPDATA ?? '/tmp', 'trimlc'), 'seats-mresidents.json');
+                if (!existsSync(rp)) return null;
+                const roster = JSON.parse(readFileSync(rp, 'utf-8')) as { seats?: Array<{ seat?: string; mode?: string }> };
+                const row = (roster.seats ?? []).find((x) => x.seat === lookupKey || x.seat === session.name);
+                return row && row.mode === 'resident' ? row : null;
+              } catch { return null; }
+            })();
+            if (residentRoute) {
+              const keeperPort = parseInt(process.env.B8_DISPATCH_PORT ?? '18719', 10);
+              const msgId = `mlc-r-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+              const fwd = await new Promise<{ code: number; body: string }>((resolve) => {
+                import('node:http').then(({ request }) => {
+                  try {
+                    const payload = JSON.stringify({
+                      seat: residentRoute.seat, msgId, nonce: msgId.slice(-8), sourceSeat: 'tos',
+                      priority: typeof body.priority === 'string' ? body.priority : 'task',
+                      content: body.message.trim(),
+                    });
+                    const rq = request({ hostname: '127.0.0.1', port: keeperPort, path: '/deliver', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }, timeout: 5000 }, (rs) => {
+                      const cs: Buffer[] = [];
+                      rs.on('data', (c: Buffer) => cs.push(c));
+                      rs.on('end', () => resolve({ code: rs.statusCode ?? 0, body: Buffer.concat(cs).toString('utf-8') }));
+                    });
+                    rq.on('error', (e: Error) => resolve({ code: 0, body: e.message }));
+                    rq.on('timeout', () => { rq.destroy(); resolve({ code: 0, body: 'keeper-timeout' }); });
+                    rq.end(payload);
+                  } catch (e) { resolve({ code: 0, body: (e as Error).message }); }
+                }).catch((e) => resolve({ code: 0, body: (e as Error).message }));
+              });
+              if (fwd.code === 202) {
+                res.writeHead(202, { 'content-type': 'application/json' });
+                res.end(JSON.stringify({ delivered_resident: true, msg_id: msgId, seat: lookupKey, keeper_body: fwd.body.slice(0, 200) }));
+                return;
+              }
+              // keeper 不可达→回落 fork 形（现役链保底·如实注旁路写权面）
+              res.writeHead(502, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: 'keeper_unreachable', code: fwd.code, detail: fwd.body.slice(0, 120), task: { taskId, status: 'failed' } }));
+              return;
+            }
             const bridge = await sendClaudeMessage(session.sessionId, body.message.trim(), {
               cwd: session.cwd || env.projectRoot,
               timeoutMs,
