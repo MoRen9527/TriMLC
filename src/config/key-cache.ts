@@ -538,7 +538,7 @@ export async function initKeyCache(apiUrl: string, dataDir: string, apiToken?: s
     if (_keyCache) {
       console.warn(`[trilc:keys] pull failed, using cached config (attribution: ${pull.attribution ?? 'network'}): ${pull.message}`);
     } else {
-      console.error(`[trilc:keys] no cached config and pull failed (attribution: ${pull.attribution ?? 'network'}) — chat will use env/defaults (tier3): ${pull.message}`);
+      console.error(`[trilc:keys] no cached config and pull failed (attribution: ${pull.attribution ?? 'network'}) — CLI will use env/defaults (tier3) — TUI chat removed 2026-12-13 (CR-1): ${pull.message}`);
     }
   }
 
