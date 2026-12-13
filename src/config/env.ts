@@ -150,6 +150,19 @@ function resolveVersion(): string {
   return '1.0.0';
 }
 
+// ── H-8（B8 门禁线⑤）: TRIMLC/TRILC_DATA_DIR 新旧混用清——数据目录单源收敛 ──
+// 勘定实锚: 旧键 TRILC_DATA_DIR（TriLC 改名 TriMLC 遗留·10+ 处散读）vs 新键
+// TRIMLC_DATA_DIR（新码面 3 处）双键分裂=数据分裂实害（同目录两键不同值）。
+// 单源形: 新键优先·旧键回落兼容（迁移过渡）·都缺=缺省 LOCALAPPDATA/trilc。
+// env 迁移注: 部署合同 env 改名涉 daemon 停起窗（mc_link 先例形）——旧键退役候窗令。
+export function resolveDataDir(): string {
+  const fresh = process.env.TRIMLC_DATA_DIR?.trim();
+  if (fresh) return fresh;
+  const legacy = process.env.TRILC_DATA_DIR?.trim();
+  if (legacy) return legacy;
+  return `${process.env.LOCALAPPDATA ?? process.env.HOME ?? '/tmp'}/trilc`;
+}
+
 export function readEnv(): TriLCEnv {
   const nodeId = process.env.TRILC_NODE_ID ?? `${hostname()}-${process.pid}`;
   // FADE-011 S3 (CTO ruling, escalated in the S2 report): empty/whitespace
@@ -157,7 +170,7 @@ export function readEnv(): TriLCEnv {
   // previously produced drive-root files (template `${dataDir}/fade.db`) or
   // cwd-relative ones (join(dataDir, …)).
   const dataDirRaw = process.env.TRILC_DATA_DIR?.trim();
-  const dataDir = dataDirRaw ? dataDirRaw : `${process.env.LOCALAPPDATA ?? process.env.HOME ?? '/tmp'}/trilc`;
+  const dataDir = resolveDataDir(); // H-8 单源收敛（新键优先·旧键回落·缺省 LOCALAPPDATA/trilc——语义与原 trim() 面等价）
   const projectRoot = process.env.TRILC_PROJECT_ROOT ?? process.cwd();
   const debugMode = process.env.TRILC_DEBUG === '1';
   if (debugMode) {

@@ -12,6 +12,7 @@ import type { TriLCDaemonServiceConfig } from './daemon/service.js';
 // REQ-018: PID management lives in pidfile.ts (shared with the daemon).
 import { findProcessByPort, isProcessAlive, readPid, removePidFile, verifyPortPidConsistency, waitProcessExit } from './pidfile.js';
 import { installTrimcTokenFetch } from './trimc-auth.js';
+import { resolveDataDir } from './config/env.js';
 // TASK-TRIMODEL-RECOVERY-LADDER-01 波③：TriModel 直连恢复梯命令族（core=TriCode trimodel-cli，
 // 本 bin 只做 CoreIO 注入+runCli 派发——core 零仓感知，仓特有项在此注入）。
 import { defaultL2FlagPath, makeCoreIO, runCli, type ProbeReading } from '@trimetaverse/tricode/trimodel-cli';
@@ -208,7 +209,7 @@ async function cmdStart(port: number, permissionMode?: string, allowRules?: stri
 
   // ①诊断修复（日志两层第一层）：daemon 子进程输出落盘
   // <dataDir>/daemon/daemon.log（此前 stdio:'ignore' 全丢——崩溃无可诊断）
-  const daemonDataDir = process.env.TRILC_DATA_DIR ?? `${process.env.LOCALAPPDATA ?? process.env.HOME ?? '/tmp'}/trilc`;
+  const daemonDataDir = resolveDataDir();
   const daemonLogDir = join(daemonDataDir, 'daemon');
   mkdirSync(daemonLogDir, { recursive: true });
   const daemonLogPath = join(daemonLogDir, 'daemon.log');
@@ -620,7 +621,7 @@ function resolveDaemonConfig(port: number): TriLCDaemonServiceConfig {
     entryScript,
     programArgs: ['start', '--port', String(port)],
     cwd: process.cwd(),
-    dataDir: process.env.TRILC_DATA_DIR ?? `${process.env.LOCALAPPDATA ?? process.env.HOME ?? '/tmp'}/trilc`,
+    dataDir: resolveDataDir(),
     port,
   };
 }
@@ -1245,7 +1246,7 @@ const { command, port, serviceName, displayName, agent, resume, listSessions, pe
       const sub = process.argv[3];
       if (sub === 'reset') {
         const { CompanyInitState } = await import('./company/init-state.js');
-        const dataDir = process.env.TRILC_DATA_DIR ?? `${process.env.LOCALAPPDATA ?? process.env.HOME ?? '/tmp'}/trilc`;
+        const dataDir = resolveDataDir();
         const init = new CompanyInitState(dataDir);
         await init.reset();
         console.log('[trilc] company state reset — re-onboarding will start');
@@ -1359,7 +1360,7 @@ const { command, port, serviceName, displayName, agent, resume, listSessions, pe
     }
     case 'watchdog': {
       const { resolveWatchdogConfig, createWatchdog } = await import('./daemon/watchdog.js');
-      const dataDir = process.env.TRILC_DATA_DIR ?? `${process.env.LOCALAPPDATA ?? process.env.HOME ?? '/tmp'}/trilc`;
+      const dataDir = resolveDataDir();
       const wdConfig = resolveWatchdogConfig(port, dataDir);
       const watchdog = createWatchdog(wdConfig);
 

@@ -1874,6 +1874,23 @@ export function createTriLCApp(env: TriLCEnv) {
           const uptime = daemonStartTime > 0
             ? Math.floor((Date.now() - daemonStartTime) / 1000)
             : 0;
+          // B8②: seats 九字段投影——拉 keeper /seats（18719·b8-dispatch-port.txt 口文件·
+          // 短超时 fail-soft: keeper 不可达=seats:null 如实·零阻 healthz 主面）
+          let seatsHealth: { seats: unknown; degraded: boolean } | null = null;
+          try {
+            const portFile = pathJoin(process.env.TRIMLC_DATA_DIR ?? pathJoin(process.env.LOCALAPPDATA ?? '/tmp', 'trimlc'), 'b8-dispatch-port.txt');
+            const kp = Number(readFileSync(portFile, 'utf-8').trim());
+            if (Number.isFinite(kp) && kp > 0) {
+              const ac = new AbortController();
+              const t = setTimeout(() => ac.abort(), 1500);
+              const r = await fetch(`http://127.0.0.1:${kp}/seats`, { signal: ac.signal });
+              clearTimeout(t);
+              if (r.ok) {
+                const doc = await r.json() as { seats?: unknown; degraded?: boolean };
+                seatsHealth = { seats: doc.seats ?? null, degraded: Boolean(doc.degraded) };
+              }
+            }
+          } catch { seatsHealth = null; }
           let activeTasks = 0;
           for (const entry of taskStreams.values()) {
             if (entry.status === 'pending' || entry.status === 'running') activeTasks++;
@@ -1899,6 +1916,9 @@ export function createTriLCApp(env: TriLCEnv) {
             activeTasks,
             queueSize: eventQueue.getQueueSize(),
             power: powerHealthz(), // LG-069 电量闸一行投影（gate/batteryPresent/percent/acOnline；未启动=null）
+            // B8②: seats 九字段段（writer_count>1=degraded 汇总·单写断言面）——keeper 不可达=null 如实
+            seats: seatsHealth?.seats ?? null,
+            seats_degraded: seatsHealth?.degraded ?? false,
             version: env.version,
             daemon: {
               mode: process.platform === 'win32' ? 'schtasks' : process.platform === 'darwin' ? 'launchd' : 'systemd',

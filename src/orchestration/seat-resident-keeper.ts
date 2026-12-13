@@ -121,6 +121,58 @@ interface ResidentProc {
   lastError?: string;
 }
 
+// ── B8 门禁②: 单写断言 healthz seats 面（writer_count>1=degraded·双锚判据）──
+// 判据双锚（keeper 假阳家族不重蹈·反向腿急修三重 AND 教训内化）: ①CIM CommandLine 指纹
+// （sid8 同串）②进程启动时窗（CreationDate≥keeper 启动时戳——旧代次进程零计入）③
+// Name='claude.exe' 精确——三条件全 AND。cli_version=env CLAUDE_CLI_VERSION 供值（D2-7
+// 锁版位·复制带版本目录+关自动更新=部署面·零硬编码兜底三律）。
+const KEEPER_STARTED_AT = Date.now();
+
+export interface SeatHealthRow {
+  seat: string;
+  mode: string;
+  pid: number | null;
+  sid8: string | null;
+  last_turn_at: string | null;
+  queue_depth: number;
+  rss: number | null;
+  cli_version: string | null;
+  writer_count: number | null;
+}
+
+/** CIM 进程快照（Windows 专形·非 win=null 如实）——CommandLine/CreationDate/WorkingSetSize 三字段。 */
+export async function cimClaudeProcesses(): Promise<Array<{ pid: number; cmdLine: string; creationDate: string; rss: number }> | null> {
+  if (process.platform !== 'win32') return null;
+  return new Promise((resolve) => {
+    const { spawn: cpSpawn } = require('node:child_process') as typeof import('node:child_process');
+    // 三字段一批（零值面出机: 输出只进本函数解析——cmdLine 含 sid 指纹零落日志零落卷）
+    const p = cpSpawn('powershell.exe', ['-NoProfile', '-Command',
+      "Get-CimInstance Win32_Process -Filter \"Name='claude.exe'\" | Select-Object ProcessId,CommandLine,CreationDate,WorkingSetSize | ConvertTo-Json -Compress"], { windowsHide: true });
+    let out = '';
+    p.stdout.on('data', (c: Buffer) => { out += c.toString('utf-8'); });
+    p.on('error', () => resolve(null));
+    p.on('close', () => {
+      try {
+        const parsed = JSON.parse(out || '[]');
+        const arr = Array.isArray(parsed) ? parsed : [parsed];
+        resolve(arr.filter((r) => r && r.ProcessId).map((r) => ({
+          pid: Number(r.ProcessId),
+          cmdLine: String(r.CommandLine ?? ''),
+          creationDate: String(r.CreationDate ?? ''),
+          rss: Number(r.WorkingSetSize ?? 0),
+        })));
+      } catch { resolve(null); }
+    });
+  });
+}
+
+/** CIM CreationDate（yyyymmddHHMMSS.ffffff+xxx DMTF 形）→ ms（假阳防时窗锚）。 */
+export function cimDateToMs(dmtf: string): number | null {
+  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/.exec(dmtf);
+  if (!m) return null;
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+}
+
 export interface KeeperEvent {
   ts: string;
   kind: 'spawn' | 'exit' | 'stale-exit' | 'revive' | 'refuse' | 'stdin-error';
@@ -132,6 +184,7 @@ export class ResidentKeeper {
   private procs = new Map<string, ResidentProc>();
   private events: KeeperEvent[] = [];
   private dispatchers = new Map<string, ResidentDispatcher>();
+  private lastTurnAt = new Map<string, string>(); // B8②: seat→末次 dispatch ISO（healthz 面）
   private journal: DispatchJournal;
   constructor(
     private rosterPath: string,
@@ -142,8 +195,46 @@ export class ResidentKeeper {
     this.journal = new DispatchJournal(join(dirname(rosterPath), 'dispatch-journal.jsonl'));
   }
 
+  /** B8②: seats 九字段健康快照（writer_count CIM 双锚·cli_version env 供值·rss 进程面）。 */
+  async seatsSnapshot(): Promise<SeatHealthRow[]> {
+    const cliVersion = process.env.CLAUDE_CLI_VERSION?.trim() || null;
+    let cims: NonNullable<Awaited<ReturnType<typeof cimClaudeProcesses>>> | null = null;
+    try { cims = await cimClaudeProcesses(); } catch { cims = null; }
+    let rosterSeats: SeatModeEntry[] = [];
+    try {
+      const doc = loadRoster(this.rosterPath);
+      rosterSeats = (doc.seats ?? []).filter((s) => s.mode === 'resident');
+    } catch { /* roster 读败=procs 面 fallback */ }
+    const seen = new Set<string>();
+    const rows: SeatHealthRow[] = [];
+    const pushRow = async (seat: string, mode: string, entry?: SeatModeEntry): Promise<void> => {
+      if (seen.has(seat)) return;
+      seen.add(seat);
+      const proc = this.procs.get(seat);
+      const d = this.dispatchers.get(seat);
+      const sid = entry?.sessionId ?? null;
+      const sid8 = sid ? sid.slice(-8) : null;
+      const rss = proc && cims ? (cims.find((p) => p.pid === proc.child.pid)?.rss ?? null) : null;
+      rows.push({
+        seat,
+        mode,
+        pid: proc?.child.pid ?? null,
+        sid8,
+        last_turn_at: this.lastTurnAt.get(seat) ?? null,
+        queue_depth: d ? d.queueDepth() : 0,
+        rss,
+        cli_version: cliVersion,
+        writer_count: cims ? await countWriters(sid8, cims) : null,
+      });
+    };
+    for (const e of rosterSeats) await pushRow(e.seat, e.mode, e);
+    for (const [seat, proc] of this.procs) await pushRow(seat, 'resident', proc.entry);
+    return rows;
+  }
+
   /** 接线段 M-2/3/4/5: 投递入口（受理面·dispatcher per-seat 独占） */
   dispatch(req: { seat: string; msgId: string; nonce: string; sourceSeat: string; priority: PriorityName; content: string }) {
+    this.lastTurnAt.set(req.seat, new Date().toISOString()); // B8② healthz 面
     let d = this.dispatchers.get(req.seat);
     const curProc = this.procs.get(req.seat);
     // H-1 丙形主守卫（CTO 裁 334bd83d8）: pid 对表——代次切换漏重建路径（revive 外·含 keeper 重启收养/G-4）→甲形同路径重建+迁移
@@ -359,6 +450,14 @@ export function main(argv: string[] = process.argv.slice(2)): void {
   const port = parseInt(process.env.B8_DISPATCH_PORT ?? '18719', 10);
   import('node:http').then(({ createServer }) => {
     const srv = createServer((rq, rs) => {
+      // B8②: GET /seats——九字段健康快照（daemon healthz 投影消费面·writer_count 双锚 CIM）
+      if (rq.method === 'GET' && rq.url?.startsWith('/seats')) {
+        keeper.seatsSnapshot().then((rows) => {
+          rs.writeHead(200, { 'content-type': 'application/json' });
+          rs.end(JSON.stringify({ ok: true, seats: rows, degraded: rows.some((r) => (r.writer_count ?? 0) > 1) }));
+        }).catch((e) => { rs.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: false, error: (e as Error).message })); });
+        return;
+      }
       if (rq.method !== 'POST' || !rq.url?.startsWith('/deliver')) { rs.writeHead(404).end(); return; }
       const chunks: Buffer[] = [];
       rq.on('data', (c: Buffer) => chunks.push(c));
@@ -388,6 +487,20 @@ export function gracefulShutdown(keeper: ResidentKeeper): void {
   };
   process.on('SIGTERM', handler);
   process.on('SIGINT', handler);
+}
+
+/** B8②: writer_count CIM 双锚计数（三重 AND: 指纹+启动时窗+名精确·假阳家族不重蹈）。 */
+export async function countWriters(sid8: string | null, cims: NonNullable<Awaited<ReturnType<typeof cimClaudeProcesses>>>): Promise<number | null> {
+  if (!sid8) return null;
+  const keeperStartMs = KEEPER_STARTED_AT;
+  let n = 0;
+  for (const p of cims) {
+    if (!p.cmdLine.includes(sid8)) continue;                    // 锚①: 指纹
+    const ms = cimDateToMs(p.creationDate);
+    if (ms === null || ms < keeperStartMs - 60_000) continue;   // 锚②: 启动时窗（±60s 容差防钟差）
+    n++;                                                         // 锚③已在 CIM filter Name='claude.exe'
+  }
+  return n;
 }
 
 // ESM 直跑判主（tsx/node --import 形·require.main 不可用）
